@@ -22,6 +22,9 @@
 #include <cub/util_ptx.cuh>
 
 #include <cuda/__cmath/pow2.h>
+#include <cuda/__iterator/counting_iterator.h>
+#include <cuda/__iterator/permutation_iterator.h>
+#include <cuda/__iterator/transform_iterator.h>
 #include <cuda/std/__algorithm/min.h>
 #include <cuda/std/__type_traits/is_same.h>
 
@@ -249,6 +252,34 @@ class BlockMergeSortStrategy
   {
     __shared__ _TempStorage private_storage;
     return private_storage;
+  }
+
+  // Permute only within an ItemsPerThread-sized chunk. The one-past slot maps
+  // to itself because NumThreads is a multiple of the number of items per 128 bytes.
+  template <class Item>
+  struct SharedIndex
+  {
+    _CCCL_HOST_DEVICE_API constexpr int operator()(int i) const
+    {
+      constexpr unsigned int items_per_line = 128u / static_cast<unsigned int>(sizeof(Item));
+      const auto index                      = static_cast<unsigned int>(i);
+      return static_cast<int>(index ^ ((index / items_per_line) & (ItemsPerThread - 1)));
+    }
+  };
+
+  template <class Item>
+  _CCCL_DEVICE_API static auto SharedIterator(Item* ptr)
+  {
+    if constexpr ((sizeof(Item) == 8 || sizeof(Item) == 16) && ItemsPerThread >= 2 && ItemsPerThread <= 16
+                  && (ItemsPerThread & (ItemsPerThread - 1)) == 0 && NumThreads >= 32)
+    {
+      return ::cuda::make_permutation_iterator(
+        ptr, ::cuda::make_transform_iterator(::cuda::make_counting_iterator(0), SharedIndex<Item>{}));
+    }
+    else
+    {
+      return ptr;
+    }
   }
 
   const unsigned int linear_tid;
@@ -836,7 +867,7 @@ private:
     for (int item = 0; item < ItemsPerThread; ++item)
     {
       const int idx                 = (ItemsPerThread * linear_tid) + item;
-      temp_storage.keys_shared[idx] = keys[item];
+      SharedIterator(temp_storage.keys_shared)[idx] = keys[item];
     }
     if (linear_tid == 0)
     {
@@ -853,7 +884,7 @@ private:
     for (int item = 0; item < ItemsPerThread; ++item)
     {
       const int idx                  = (ItemsPerThread * linear_tid) + item;
-      temp_storage.items_shared[idx] = items[item];
+      SharedIterator(temp_storage.items_shared)[idx] = items[item];
     }
 
     Sync();
@@ -861,7 +892,7 @@ private:
     _CCCL_PRAGMA_UNROLL_FULL()
     for (int item = 0; item < ItemsPerThread; ++item)
     {
-      items[item] = temp_storage.items_shared[indices[item]];
+      items[item] = SharedIterator(temp_storage.items_shared)[indices[item]];
     }
   }
 
@@ -987,8 +1018,8 @@ private:
       const int keys2_count = keys2_end - keys2_beg;
 
       const int partition_diag = _CUB::MergePath(
-        &temp_storage.keys_shared[keys1_beg],
-        &temp_storage.keys_shared[keys2_beg],
+        SharedIterator(temp_storage.keys_shared) + keys1_beg,
+        SharedIterator(temp_storage.keys_shared) + keys2_beg,
         keys1_count,
         keys2_count,
         diag,
@@ -999,7 +1030,7 @@ private:
       const int keys1_count_loc = keys1_end - keys1_beg_loc;
       const int keys2_count_loc = keys2_end - keys2_beg_loc;
       _CUB::detail::serial_merge<Unroll>(
-        &temp_storage.keys_shared[0],
+        SharedIterator(temp_storage.keys_shared),
         keys1_beg_loc,
         keys2_beg_loc,
         keys1_count_loc,
